@@ -1,0 +1,66 @@
+# ---------------------------------------------------------------- Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.ipynb_checkpoints/
+
+# ---------------------------------------------------------------- virtual environments and local settings
+.venv/
+venv/
+env/
+.env
+
+# ---------------------------------------------------------------- editors and operating systems
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# ---------------------------------------------------------------- datasets (raw or preprocessed) are never committed
+data/
+datasets/
+*.nc
+*.nc4
+*.grib
+*.grib2
+*.zarr
+*.h5
+*.hdf5
+*.npy
+*.npz
+
+# ---------------------------------------------------------------- caches and checkpoints
+# The simulated sandbox data is regenerated deterministically (about 15 s).  Only the four small frozen
+# sandbox backbones behind RESULTS.md are tracked; every other cache or checkpoint (ERA5 backbones,
+# preprocessed fields, profiler scratch) stays local.
+/artifacts/*
+!/artifacts/backbone_data_seed0.pt
+!/artifacts/backbone_data_seed1.pt
+!/artifacts/backbone_data_seed2.pt
+!/artifacts/backbone_physics_seed0.pt
+checkpoints/
+*.ckpt
+*.safetensors
+wandb/
+runs/
+lightning_logs/
+
+# ---------------------------------------------------------------- temporary files and logs
+# results/logs/ holds the run logs that document RESULTS.md and is kept on purpose.
+/logs/
+*.log
+!/results/logs/*.log
+nohup.out
+*.tmp
+*.bak
+tmp/
