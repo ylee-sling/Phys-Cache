@@ -13,6 +13,12 @@ Keys, values, positional information and score metadata of evicted tokens are
 discarded jointly.  The engine only ever receives the observed context and the
 model's own predictions, so no policy can access future ground truth.
 
+Accelerators.  Every tensor the engine and the policies create lives on the
+device of the backbone: scores, token metadata, random keys (device-side
+generators) and the selection itself (float32 sorts).  Nothing is read back to
+the host inside a rollout, so there is no CPU-GPU round trip between steps.
+For inference the keys and values are held in a preallocated ``StaticKVCache``.
+
 Token bookkeeping.  The per-token metadata dict holds tensors of shape
 [batch, n_tokens] (or [batch, n_tokens, 2] for positions):
     time      1-indexed step s at which the token entered
@@ -31,10 +37,27 @@ from typing import Dict, List, Optional, Sequence
 import torch
 
 from .diagnostics import PhysicalDiagnostics
-from .model import BlockCausalForecaster, KVCache, Normalizer
+from .model import AnyKVCache, BlockCausalForecaster, KVCache, Normalizer
+from .runtime import NULL_PROFILER, make_generator
 
 Tensor = torch.Tensor
 Meta = Dict[str, Tensor]
+_BIG = 3.0e38                     # finite float32 stand-in for +-inf utilities
+
+
+class _DeviceRandom:
+    """Seeded uniform numbers drawn directly on the device they are used on."""
+
+    seed = 0
+
+    def _reset_random(self) -> None:
+        self._gen: Optional[torch.Generator] = None
+        self._gen_device: Optional[torch.device] = None
+
+    def _rand(self, shape, device: torch.device) -> Tensor:
+        if getattr(self, "_gen", None) is None or self._gen_device != device:
+            self._gen, self._gen_device = make_generator(device, self.seed), device
+        return torch.rand(tuple(shape), generator=self._gen, device=device)
 
 
 # --------------------------------------------------------------------------- #
@@ -48,20 +71,25 @@ def budget_from_ratio(r: float, n_full: int, w: int, n_tokens: int) -> int:
     return B
 
 
-def select_protected_topk(score: Tensor, times: Tensor, t: int, budget: int, w: int) -> Tensor:
+def select_protected_topk(score: Tensor, times: Tensor, t: int, budget: int, w: int,
+                          validate: bool = True) -> Tensor:
     """Eq. 24: indices of C_t = M_t U TopK(A_t \\ M_t, B - |M_t|; s(t)).
 
     score, times : [batch, n] utility s_i(t) and entry step of every candidate
     Returns sorted indices [batch, min(n, budget)].  The w most recent temporal
     blocks M_t (Eq. 21) are always kept; ties are broken by recency.
+
+    ``validate`` checks on the fly that the protected window fits into the
+    budget, which reads one number back from the device.  The rollout engine
+    verifies B >= w N once when it is created and switches the check off.
     """
     n = score.shape[1]
     if n <= budget:
         return torch.arange(n, device=score.device).expand(score.shape[0], n)
     protected = times >= t - w + 1
-    if int(protected.sum(dim=1).max()) > budget:
+    if validate and int(protected.sum(dim=1).max()) > budget:
         raise ValueError("budget smaller than the protected recent window (B < w N)")
-    s = torch.nan_to_num(score.double(), nan=0.0, posinf=1e300, neginf=-1e300)
+    s = torch.nan_to_num(score.float(), nan=0.0, posinf=_BIG, neginf=-_BIG)
     s = s.masked_fill(protected, float("inf"))
     # stable two-pass sort: recency first, then utility -> equal utilities keep the recency order
     by_recency = torch.argsort(times, dim=1, descending=True, stable=True)
@@ -101,11 +129,12 @@ class StepContext:
     t: int                        # 1-indexed step of the block entering the cache
     x_cur: Tensor                 # [B, C, H, W] field entering at step t (physical units)
     x_prev: Optional[Tensor]      # field of step t-1 (None at the first step)
-    vel: Tensor                   # wind at step t        [B, 2, h, w]
-    vel_prev: Optional[Tensor]    # wind at step t-1
+    vel: Optional[Tensor]         # external wind at step t [B, 2, h, w]; None if the wind is part of the state
+    vel_prev: Optional[Tensor]    # external wind at step t-1
     is_forecast: bool             # True if x_cur is a model prediction
     n_tokens: int                 # N, tokens per temporal block
     w: int                        # protected recent blocks
+    validate: bool = True         # run the on-the-fly budget check of the selection rule
 
 
 class CachePolicy:
@@ -131,7 +160,8 @@ class CachePolicy:
         raise NotImplementedError
 
     def select(self, meta: Meta, ctx: StepContext, budget: int) -> Tensor:
-        return select_protected_topk(self.utility(meta, ctx), meta["time"], ctx.t, budget, ctx.w)
+        return select_protected_topk(self.utility(meta, ctx), meta["time"], ctx.t, budget, ctx.w,
+                                     validate=ctx.validate)
 
     def project(self, x: Tensor) -> Tensor:
         """Optional projection of a predicted field before it is fed back."""
@@ -139,11 +169,22 @@ class CachePolicy:
 
 
 class FullCache(CachePolicy):
-    """Uncompressed reference: every historical key / value is retained."""
+    """Uncompressed reference: every historical key / value is retained.
+
+    ``materialize_attention=True`` makes the backbone build the explicit
+    attention matrix (and aggregate it) although the policy does not use it;
+    the profiler uses this variant to separate the cost of attention
+    materialisation from the fused attention kernel.
+    """
     name = "Full KV Cache"
 
+    def __init__(self, materialize_attention: bool = False):
+        self.needs_attention = bool(materialize_attention)
+        if materialize_attention:
+            self.name = "Full KV Cache (explicit attention)"
+
     def utility(self, meta: Meta, ctx: StepContext) -> Tensor:
-        return meta["time"].double()
+        return meta["time"].float()
 
 
 class SlidingWindow(CachePolicy):
@@ -151,22 +192,22 @@ class SlidingWindow(CachePolicy):
     name = "Sliding Window"
 
     def utility(self, meta: Meta, ctx: StepContext) -> Tensor:
-        return meta["time"].double()
+        return meta["time"].float()
 
 
-class RandomEviction(CachePolicy):
+class RandomEviction(_DeviceRandom, CachePolicy):
     """Protect M_t, keep a uniformly random subset of the older candidates."""
     name = "Random Eviction"
 
     def __init__(self, seed: int = 0):
         self.seed = seed
-        self.gen = torch.Generator().manual_seed(seed)
+        self._reset_random()
 
     def reset(self) -> None:
-        self.gen = torch.Generator().manual_seed(self.seed)
+        self._reset_random()
 
     def utility(self, meta: Meta, ctx: StepContext) -> Tensor:
-        return torch.rand(meta["time"].shape, generator=self.gen).to(meta["time"].device)
+        return self._rand(meta["time"].shape, meta["time"].device)
 
 
 class H2O(CachePolicy):
@@ -187,11 +228,11 @@ class StreamingLLM(CachePolicy):
     name = "StreamingLLM"
 
     def utility(self, meta: Meta, ctx: StepContext) -> Tensor:
-        t = meta["time"].double()
-        return t + (meta["time"] == 1).double() * 1e6
+        t = meta["time"].float()
+        return t + (meta["time"] == 1).float() * 1e6
 
 
-class PhysCache(CachePolicy):
+class PhysCache(_DeviceRandom, CachePolicy):
     """PhysCache: s_i(t) = lambda * p_i + (1 - lambda) * a_i(t)   (Eq. 20).
 
     lam = 0  -> matched attention-only cache (Eq. 47)
@@ -224,7 +265,7 @@ class PhysCache(CachePolicy):
         self.rho = float(rho)
         self.shuffle = shuffle
         self.seed = seed
-        self.gen = torch.Generator().manual_seed(seed)
+        self._reset_random()
         self.regime_gate = regime_gate
         self.transport = transport
         self.projection = projection
@@ -239,7 +280,7 @@ class PhysCache(CachePolicy):
                 or self.transport is not None)
 
     def reset(self) -> None:
-        self.gen = torch.Generator().manual_seed(self.seed)
+        self._reset_random()
         self._activity = None
 
     def new_block_meta(self, ctx: StepContext) -> Meta:
@@ -256,7 +297,7 @@ class PhysCache(CachePolicy):
         else:
             meta["phys"] = torch.zeros(B, N, device=dev, dtype=dtype)
         if self.shuffle:
-            meta["key"] = torch.rand((B, N), generator=self.gen).to(device=dev, dtype=dtype)
+            meta["key"] = self._rand((B, N), dev).to(dtype)
         if self.transport is not None:
             meta["pos"] = self.transport.initial_positions(B, N, dev, dtype)
         return meta
@@ -287,15 +328,28 @@ class PhysCache(CachePolicy):
 # Rollout engine
 # --------------------------------------------------------------------------- #
 class RolloutEngine:
-    """Frozen backbone + one cache policy, advanced one temporal block at a time."""
+    """Frozen backbone + one cache policy, advanced one temporal block at a time.
+
+    capacity : number of token slots to preallocate for the keys / values.  When
+               given, the engine uses a ``StaticKVCache`` that is written and
+               compacted in place (inference); otherwise the functional
+               ``KVCache`` that grows by concatenation (needed by the oracle
+               analysis, which copies and masks the cache).
+    profiler : optional ``runtime.RolloutProfiler`` receiving the phase timings.
+    """
 
     def __init__(self, model: BlockCausalForecaster, norm: Normalizer, policy: CachePolicy,
-                 budget: Optional[int] = None, w: int = 2, eps: float = 1e-12):
+                 budget: Optional[int] = None, w: int = 2, eps: float = 1e-12,
+                 capacity: Optional[int] = None, profiler=None):
+        if budget is not None and budget < w * model.N:
+            raise ValueError(f"budget B={budget} violates B >= w*N = {w * model.N} (Eq. 22)")
         self.model, self.norm, self.policy = model, norm, policy
         self.budget, self.w, self.eps = budget, w, eps
+        self.capacity = capacity
+        self.profiler = NULL_PROFILER if profiler is None else profiler
         self.N = model.N
         self.t = 0
-        self.cache: Optional[KVCache] = None
+        self.cache: Optional[AnyKVCache] = None
         self.meta: Meta = {}
         self.x_prev: Optional[Tensor] = None
         self.vel_prev: Optional[Tensor] = None
@@ -312,19 +366,25 @@ class RolloutEngine:
         if self.removed is None or self.cache is None or self.cache.n_tokens == 0:
             return None
         ids = self.token_ids(self.meta, self.N)
-        return ~(ids.unsqueeze(-1) == self.removed.unsqueeze(1)).any(dim=-1)
+        return ~(ids.unsqueeze(-1) == self.removed.to(ids.device).unsqueeze(1)).any(dim=-1)
 
     @torch.no_grad()
-    def feed(self, x_in: Tensor, vel: Tensor, is_forecast: bool = False) -> Tensor:
-        """Process the next block and update the cache.  Returns X_hat_{t+1} (physical units)."""
+    def feed(self, x_in: Tensor, vel: Optional[Tensor] = None, is_forecast: bool = False) -> Tensor:
+        """Process the next block and update the cache.  Returns X_hat_{t+1} (physical units).
+
+        ``vel`` is the external wind of the simulated benchmark; it is ``None`` when
+        the wind is part of the state (atmospheric fields).
+        """
+        prof = self.profiler
         dtype = self.model.pos_space.dtype
-        x_in, vel = x_in.to(dtype), vel.to(dtype)
+        x_in = x_in.to(dtype)
+        vel = None if vel is None else vel.to(dtype)
         B, N = x_in.shape[0], self.N
         self.t += 1
         t = self.t
-        ctx = StepContext(t, x_in, self.x_prev, vel, self.vel_prev, is_forecast, N, self.w)
+        ctx = StepContext(t, x_in, self.x_prev, vel, self.vel_prev, is_forecast, N, self.w, validate=False)
         if self.cache is None:
-            self.cache = self.model.empty_cache(B)
+            self.cache = self.model.empty_cache(B, capacity=self.capacity)
 
         # (1) metadata of the entering tokens; p_i is computed once and stored
         new: Meta = {
@@ -333,36 +393,47 @@ class RolloutEngine:
             "attn": torch.zeros(B, N, dtype=dtype, device=x_in.device),
             "attn_cum": torch.zeros(B, N, dtype=dtype, device=x_in.device),
         }
-        new.update(self.policy.new_block_meta(ctx))
+        with prof.phase("diagnostics"):
+            new.update(self.policy.new_block_meta(ctx))
 
         # (2) frozen backbone step on the candidate set A_t = C_{t-1} U I_t
-        out = self.model.step(self.norm.encode(x_in), t - 1, self.cache, self._key_mask(),
-                              need_relevance=self.policy.needs_attention)
-        cache = self.cache.append(out.k_new, out.v_new)
+        with prof.phase("model"):
+            out = self.model.step(self.norm.encode(x_in), t - 1, self.cache, self._key_mask(),
+                                  need_relevance=self.policy.needs_attention, profiler=prof)
+            cache = self.cache.commit(N) if self.cache.is_static else self.cache.append(out.k_new, out.v_new)
+            pred = self.norm.decode(out.pred)
         meta = {k: torch.cat([self.meta[k], v], dim=1) if self.meta else v for k, v in new.items()}
         n = cache.n_tokens
         self.candidates.append(n)
 
         # (3) aggregated attention relevance and its EMA (Eqs. 16-19)
         if self.policy.needs_attention:
-            u = out.relevance                                                   # Eq. 16
-            u_tilde = u / (u.max(dim=1, keepdim=True).values + self.eps)        # Eq. 17
-            rho = self.policy.rho
-            a_old = rho * meta["attn"][:, : n - N] + (1.0 - rho) * u_tilde[:, : n - N]   # Eq. 18
-            meta["attn"] = torch.cat([a_old, u_tilde[:, n - N:]], dim=1)        # Eq. 19 for new tokens
-            meta["attn_cum"] = meta["attn_cum"] + u
+            with prof.phase("attention"):
+                u = out.relevance                                                   # Eq. 16
+                u_tilde = u / (u.max(dim=1, keepdim=True).values + self.eps)        # Eq. 17
+                rho = self.policy.rho
+                a_old = rho * meta["attn"][:, : n - N] + (1.0 - rho) * u_tilde[:, : n - N]   # Eq. 18
+                meta["attn"] = torch.cat([a_old, u_tilde[:, n - N:]], dim=1)        # Eq. 19 for new tokens
+                meta["attn_cum"] = meta["attn_cum"] + u
 
         # (4) budget-constrained cache update (Eqs. 21-24)
-        meta = self.policy.update_meta(meta, ctx)
+        with prof.phase("filters"):
+            meta = self.policy.update_meta(meta, ctx)
         if self.budget is not None and n > self.budget:
-            idx = self.policy.select(meta, ctx, self.budget)
-            cache = cache.gather(idx)
-            meta = gather_meta(meta, idx)
+            with prof.phase("topk"):
+                idx = self.policy.select(meta, ctx, self.budget)
+            with prof.phase("gather"):
+                cache = cache.gather(idx)
+                meta = gather_meta(meta, idx)
         self.cache, self.meta = cache, meta
         self.x_prev, self.vel_prev = x_in, vel
         self.occupancy.append(cache.n_tokens)
         self.kv_bytes.append(cache.nbytes)
-        return self.norm.decode(out.pred)
+        return pred
+
+    def meta_bytes(self) -> int:
+        """Bytes of the per-token cache-management metadata (per sequence)."""
+        return sum(v[0].numel() * v.element_size() for v in self.meta.values())
 
     def expand(self, m: int) -> None:
         """Replicate a batch-1 state m times (used to batch counterfactual rollouts)."""
@@ -375,13 +446,16 @@ class RolloutEngine:
         self.vel_prev = None if self.vel_prev is None else rep(self.vel_prev)
 
 
-def forecast_wind(vel_ctx: Tensor, t: int, period: Optional[int]) -> Tensor:
+def forecast_wind(vel_ctx: Optional[Tensor], t: int, period: Optional[int]) -> Optional[Tensor]:
     """Wind used by the cache manager at step t (1-indexed), from context wind only.
 
     For observed steps this is the observed wind.  For forecast steps (t > L)
     the observed wind is extended with its known period (v_t = v_{t - mP}); with
     ``period=None`` the last observed wind is held.  Future wind is never read.
+    ``vel_ctx=None`` (wind is part of the state) returns ``None``.
     """
+    if vel_ctx is None:
+        return None
     L = vel_ctx.shape[1]
     if t <= L:
         return vel_ctx[:, t - 1]
@@ -397,48 +471,79 @@ class RolloutResult:
     occupancy: List[int]                # retained tokens per layer after each processed block
     candidates: List[int]               # |A_t| at each step (transient)
     kv_bytes: List[int]                 # persistent K/V bytes per sequence after each step
-    latency_ctx: List[float] = field(default_factory=list)    # seconds per context step
-    latency_roll: List[float] = field(default_factory=list)   # seconds per autoregressive step
+    latency_ctx: List[float] = field(default_factory=list)    # host seconds per context step (CPU timing only)
+    latency_roll: List[float] = field(default_factory=list)   # host seconds per autoregressive step
     engine: Optional[RolloutEngine] = None
 
 
 @torch.no_grad()
 def run_rollout(model: BlockCausalForecaster, norm: Normalizer, policy: CachePolicy, x_ctx: Tensor,
-                vel_ctx: Tensor, K: int, budget: Optional[int] = None, w: int = 2,
+                vel_ctx: Optional[Tensor], K: int, budget: Optional[int] = None, w: int = 2,
                 wind_period: Optional[int] = None, noise_sigma: float = 0.0,
-                noise_seed: int = 0) -> RolloutResult:
+                noise_seed: int = 0, profiler=None, static_cache: bool = True, memory=None) -> RolloutResult:
     """Process the observed context chronologically, then roll out K steps autoregressively.
 
     x_ctx   : [B, L, C, H, W] observed fields (physical units) - the only ground truth passed in
-    vel_ctx : [B, L, 2, h, w] wind at the observed steps (used by physics-aware policies only)
+    vel_ctx : [B, L, 2, h, w] wind at the observed steps (used by physics-aware policies only);
+              ``None`` when the wind is part of the state
     noise_sigma : std (in units of the channel std) of white Gaussian noise added to every
                   field entering the model - observations and fed-back predictions alike.
                   The reported forecasts are the predictions before noise injection.
+    profiler    : optional ``runtime.RolloutProfiler``; without it the host-side
+                  ``latency_ctx`` / ``latency_roll`` stamps are only meaningful on the CPU.
+    static_cache: hold keys / values in a preallocated buffer of (L + K - 1) N slots
+                  (full cache) or B + N slots (budgeted cache) instead of growing tensors.
+    memory      : optional ``runtime.MemoryTracker``; it is started before the first context
+                  block, told when the context has been set up (before the first
+                  autoregressive step) and stopped after the last step.
+
+    The inputs are moved to the device of the backbone (non-blocking); everything
+    that happens afterwards stays on that device.
     """
+    device = model.pos_space.device
+    x_ctx = x_ctx.to(device, non_blocking=True)
+    vel_ctx = None if vel_ctx is None else vel_ctx.to(device, non_blocking=True)
+    prof = NULL_PROFILER if profiler is None else profiler
     B, L = x_ctx.shape[:2]
     policy.reset()
-    engine = RolloutEngine(model, norm, policy, budget, w)
+    n_full = (L + K - 1) * model.N
+    capacity = None
+    if static_cache:
+        capacity = n_full if budget is None else min(n_full, budget + model.N)
+    engine = RolloutEngine(model, norm, policy, budget, w, capacity=capacity, profiler=prof)
     noise = None
     if noise_sigma > 0:
-        gen = torch.Generator().manual_seed(noise_seed)
-        noise = noise_sigma * torch.randn((B, L + K - 1, *x_ctx.shape[2:]), generator=gen)
-        noise = noise.to(x_ctx) * norm.std.to(x_ctx)
+        gen = torch.Generator().manual_seed(noise_seed) if device.type == "cpu" else make_generator(device, noise_seed)
+        noise = noise_sigma * torch.randn((B, L + K - 1, *x_ctx.shape[2:]), generator=gen, device=device)
+        noise = noise.to(x_ctx) * norm.stats(x_ctx)[1]
     preds: List[Tensor] = []
     lat_ctx: List[float] = []
     lat_roll: List[float] = []
     raw_pred: Optional[Tensor] = None
+    if memory is not None:
+        memory.start()
     for t in range(1, L + K):
+        if memory is not None and t == L + 1:
+            memory.boundary()
         tic = time.perf_counter()
+        prof.begin_step("context" if t <= L else "rollout")
         if t <= L:
             x_in = x_ctx[:, t - 1]
             if noise is not None:
                 x_in = x_in + noise[:, t - 1]
         else:
-            x_in = raw_pred if noise is None else raw_pred + noise[:, t - 1]
-            x_in = policy.project(x_in)
+            with prof.phase("filters"):
+                x_in = raw_pred if noise is None else raw_pred + noise[:, t - 1]
+                x_in = policy.project(x_in)
         raw_pred = engine.feed(x_in, forecast_wind(vel_ctx, t, wind_period), is_forecast=t > L)
         if t >= L:
-            preds.append(policy.project(raw_pred))
+            with prof.phase("filters"):
+                preds.append(policy.project(raw_pred))
+        prof.end_step()
         (lat_ctx if t <= L else lat_roll).append(time.perf_counter() - tic)
+    if memory is not None:
+        if K == 1:
+            memory.boundary()
+        memory.stop()
     return RolloutResult(torch.stack(preds, dim=1).to(x_ctx.dtype), engine.occupancy, engine.candidates,
                          engine.kv_bytes, lat_ctx, lat_roll, engine)

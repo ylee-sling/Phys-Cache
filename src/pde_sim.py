@@ -127,9 +127,21 @@ def grad(f: Tensor, dx: float = 1.0) -> Tensor:
     return torch.stack([ddx(f, dx), ddy(f, dx)], dim=-3)
 
 
+_DIFFUSIVITY: Dict[Tuple[float, float, torch.device, torch.dtype], Tensor] = {}
+
+
 def diffusivity(cfg: PDEConfig, like: Tensor) -> Tensor:
-    """Per-channel diffusion coefficients broadcastable to [..., C, H, W]."""
-    return torch.tensor([cfg.Du, cfg.Dc], dtype=like.dtype, device=like.device).view(2, 1, 1)
+    """Per-channel diffusion coefficients broadcastable to [..., C, H, W].
+
+    Created once per device and dtype, so the diagnostics do not copy two
+    scalars from the host at every rollout step.
+    """
+    key = (cfg.Du, cfg.Dc, like.device, like.dtype)
+    hit = _DIFFUSIVITY.get(key)
+    if hit is None:
+        hit = torch.tensor([cfg.Du, cfg.Dc], dtype=like.dtype, device=like.device).view(2, 1, 1)
+        _DIFFUSIVITY[key] = hit
+    return hit
 
 
 def reaction(x: Tensor, cfg: PDEConfig) -> Tensor:
