@@ -1,0 +1,31 @@
+cff-version: 1.2.0
+message: "If you use this code, please cite the PhysCache paper."
+title: "PhysCache: Training-Free Physics-Aware KV Cache Compression for Spatiotemporal Forecasting"
+type: software
+authors:
+  - family-names: Park
+    given-names: Keonvin
+  - family-names: Lee
+    given-names: Yeonseok
+repository-code: "https://github.com/ylee-sling/Phys-Cache"
+url: "https://arxiv.org/abs/2612.48432"
+keywords:
+  - KV cache compression
+  - spatiotemporal forecasting
+  - physics-aware machine learning
+  - weather forecasting
+preferred-citation:
+  type: article
+  title: "PhysCache: Training-Free Physics-Aware KV Cache Compression for Spatiotemporal Forecasting"
+  authors:
+    - family-names: Park
+      given-names: Keonvin
+    - family-names: Lee
+      given-names: Yeonseok
+  journal: "arXiv preprint arXiv:2612.48432"
+  year: 2026
+  url: "https://arxiv.org/abs/2612.48432"
+  identifiers:
+    - type: other
+      value: "arXiv:2612.48432"
+      description: "arXiv identifier (primary class cs.LG)"

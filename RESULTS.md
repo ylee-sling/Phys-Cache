@@ -893,3 +893,42 @@ thirds of the time; `--backbones data`, `--tf-steps`, `--ro-steps` and `--oracle
 run at the price of dropping H5, a weaker backbone or a smaller oracle sample, none of which was
 evaluated, and no GPU or many-core machine was available to test whether hardware alone reaches the
 target.
+
+## 12. After the GPU and ERA5 extension
+
+Sections 1–11 are unchanged: they are the simulator results measured on the CPU. The repository has
+since gained a GPU execution path, an ERA5 pipeline and a memory / latency profiler (see `README.md`).
+What that work did and did not establish:
+
+**The refactor did not change the simulator numbers.** On the same CPU machine, with the final code,
+
+| Check | Outcome |
+|---|---|
+| `run_sandbox_hypotheses.py` with the shipped checkpoints, compared with `results/hypotheses.json` | 4,597 of 4,597 non-timing values exactly equal |
+| `run_symbolic_extensions.py`, compared with `results/symbolic.json` | 2,529 of 2,529 non-timing values exactly equal |
+| retraining the seed-0 data-driven backbone with the new DataLoader-based training loop | bit-identical to `artifacts/backbone_data_seed0.pt` |
+| retraining the seed-0 physics-informed backbone | bit-identical to `artifacts/backbone_physics_seed0.pt` |
+| `pytest` | 118 passed, 3 skipped (the 3 need a CUDA device) |
+
+The comparisons use `scripts/compare_results.py`, which skips wall-clock fields and the record of the
+execution environment. Latency in the regenerated files is now taken through the profiler
+(`time.perf_counter` on the CPU), which measures the same interval as before.
+
+**No GPU and no ERA5 number exists yet.** The machine used for this work has no GPU, and the
+WeatherBench 2 bucket was not reachable from it. The CUDA code paths (TF32, `bf16` / `fp16` autocast,
+`torch.cuda.Event` timing, the peak-memory counters) are therefore exercised only indirectly: mixed
+precision through CPU autocast, device placement through PyTorch's `meta` device, timing and memory
+bookkeeping through injected stand-ins for the CUDA events and counters. The ERA5 pipeline was run
+end to end on a synthetic latitude–longitude series (16 × 32 in the tests; 32 × 64 with `L = 90`,
+`K = 30`, read from a Zarr store laid out like the WeatherBench 2 files, with DataLoader workers) and
+its readers were tested against local Zarr and NetCDF files with the WeatherBench 2 and CDS naming
+conventions. Those runs check that the code executes and that its invariants hold; the numbers they
+print describe synthetic waves and are not results.
+
+**What the ERA5 experiment is for.** Section 10 notes that the simulator is a favourable case for
+PhysCache: the wind is hidden from the forecaster, so the information needed to infer it exists only
+in the roughly 30 % of patches where something moves. In ERA5 the wind is part of the state and the
+dynamics are active everywhere, so that structural advantage is absent. Whether the conclusions of
+Section 1 carry over is an open question until `scripts/run_era5_experiments.py` has been run on the
+real data; its outputs (`results/era5_<H>x<W>_<frequency>.json` and `_tables.md`) and those of
+`scripts/benchmark_gpu.py` (`results/benchmark_gpu*.json` / `.md`) belong in this section.

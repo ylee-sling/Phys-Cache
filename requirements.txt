@@ -1,4 +1,14 @@
+# core: method, simulator experiments, unit tests
 torch>=2.2
 numpy>=1.24
 scipy>=1.10
 pytest>=7.0
+
+# ERA5 pipeline: reading the WeatherBench 2 bucket (Zarr on GCS) and local NetCDF / Zarr files.
+# Not needed for the simulator experiments, the smoke tests or a prepared cache (data/era5/...).
+xarray>=2023.6
+zarr>=2.14
+gcsfs>=2023.6
+fsspec>=2023.6
+dask>=2023.6
+netCDF4>=1.6

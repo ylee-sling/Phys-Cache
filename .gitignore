@@ -55,6 +55,9 @@ wandb/
 runs/
 lightning_logs/
 
+# ---------------------------------------------------------------- smoke-test output (synthetic data, not results)
+/results/smoke/
+
 # ---------------------------------------------------------------- temporary files and logs
 # results/logs/ holds the run logs that document RESULTS.md and is kept on purpose.
 /logs/
