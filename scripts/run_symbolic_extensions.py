@@ -20,6 +20,7 @@ re-calibrated on noisy validation data.  A stress test repeats the spectral
 filter with diagnostic weights that include the noise-sensitive PDE residual.
 
 Usage:  python scripts/run_symbolic_extensions.py      (re-uses artifacts/ and results/hypotheses.json)
+        python scripts/run_symbolic_extensions.py --device cuda --amp bf16     (NVIDIA GPU)
 """
 from __future__ import annotations
 
@@ -39,9 +40,11 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 
 from run_sandbox_hypotheses import (K, L, R_MAIN, W_PROTECT, WEIGHT_SETS, budgets, calibrate_physcache,  # noqa: E402
-                                    fmt_pair, log, make_diag, param_fingerprint, prepare_backbone, prepare_data)
+                                    device_note, eval_splits, fmt_pair, log, make_diag, param_fingerprint,
+                                    prepare_backbone, prepare_data)
 from src import evaluation as ev                                           # noqa: E402
 from src.cache_policies import CachePolicy, FullCache, PhysCache, SlidingWindow   # noqa: E402
+from src.runtime import add_runtime_args, runtime_from_args                 # noqa: E402
 from src.symbolic_filters import (DynamicRegimeSymbolicGate, PhysicalProjectionFilter,  # noqa: E402
                                   SpectralDiagnosticFilter, UpstreamTransportSymbolicFilter)
 
@@ -95,7 +98,7 @@ def diagnostic_robustness(diag, sdiag, weights, test, norm, sigma: float, seed: 
     """How well do physical diagnostics computed from noisy fields reproduce the clean ones?"""
     gen = torch.Generator().manual_seed(seed)
     f, v = test["fields"][:, :L], test["vel"][:, :L]
-    noisy = f + sigma * torch.randn(f.shape, generator=gen) * norm.std
+    noisy = f + sigma * torch.randn(f.shape, generator=gen).to(f.device) * norm.stats(f)[1]
     uniform = (1 / 3, 1 / 3, 1 / 3)
     out = {}
     for label, d in (("plain", diag), ("spectral", sdiag)):
@@ -111,10 +114,10 @@ def diagnostic_robustness(diag, sdiag, weights, test, norm, sigma: float, seed: 
                 per[key][0].append(d.combine(nc, w).flatten())
                 per[key][1].append(d.combine(nn_, w).flatten())
             ref.append(diag.score(f[:, s], f[:, s - 1], v[:, s], uniform).flatten())
-        quiet = torch.cat(ref).numpy() < 0.05                           # truly quiescent tokens (unfiltered clean score)
+        quiet = torch.cat(ref).cpu().numpy() < 0.05                     # truly quiescent tokens (unfiltered clean score)
         res = {"n_quiescent": int(quiet.sum()), "n_tokens": int(len(quiet))}
         for m, (c, n) in per.items():
-            c, n = torch.cat(c).numpy(), torch.cat(n).numpy()
+            c, n = torch.cat(c).cpu().numpy(), torch.cat(n).cpu().numpy()
             res[f"spearman_{m}"] = float(stats.spearmanr(c, n).statistic) if np.ptp(n) > 0 else float("nan")
             res[f"quiescent_clean_{m}"] = float(c[quiet].mean())
             res[f"quiescent_noisy_{m}"] = float(n[quiet].mean())
@@ -204,7 +207,8 @@ def build_tables(R: Dict) -> str:
     A(f"\nQuiescent tokens: unfiltered clean uniform-weight score below 0.05 ({D['plain']['n_quiescent']} of "
       f"{D['plain']['n_tokens']} tokens). `n/a`: the noisy diagnostic is constant, so no rank correlation exists.\n")
 
-    A(f"### Cache-management cost at r = {R_MAIN} (single sequence, CPU)\n")
+    where = device_note({"config": c}).replace(" (latency on ", "").rstrip(")") or "CPU"
+    A(f"### Cache-management cost at r = {R_MAIN} (single sequence, {where})\n")
     A("| Variant | Median autoregressive step (ms) +/- std of per-run means | Step time relative to full cache |")
     A("|---|---|---|")
     for name, lat in R["latency"].items():
@@ -224,16 +228,21 @@ def main() -> None:
     ap.add_argument("--artifacts", default=os.path.join(ROOT, "artifacts"))
     ap.add_argument("--out", default=os.path.join(ROOT, "results"))
     ap.add_argument("--tag", default="")
+    add_runtime_args(ap)
     args = ap.parse_args()
     os.makedirs(args.artifacts, exist_ok=True)
     os.makedirs(args.out, exist_ok=True)
     torch.manual_seed(args.seed)
     t_start = time.time()
+    rt = runtime_from_args(args)
+    log(f"[runtime] {rt.describe()}")
 
     pde, data = prepare_data(args.artifacts, args.seed, False)
-    model, norm, _ = prepare_backbone("data", pde, data, args.artifacts, args.seed, False, args.tf_steps, args.ro_steps)
+    model, norm, _ = prepare_backbone("data", pde, data, args.artifacts, args.seed, False, args.tf_steps,
+                                      args.ro_steps, rt)
     fp = param_fingerprint(model)
-    train, val, test = data["train"], data["val"], data["test"]
+    train = data["train"]                       # calibration of the symbolic filters stays on the host
+    val, test = eval_splits(data, rt)
     mean, std = norm.mean.flatten(), norm.std.flatten()
     bud = budgets(model.N)
     diag = make_diag(pde, data, norm)
@@ -368,6 +377,7 @@ def main() -> None:
                        "selected": sel_proj["best"], "table": sel_proj["table"]},
         "selection_objective": ("mean over r in " + str(list(BUDGET_RATIOS))
                                 + " of 0.5 * (clean validation RMSE + noisy validation RMSE, 2 noise seeds)"),
+        "runtime": rt.describe(),
     }
     R["frozen_check"] = {"unchanged": fp == param_fingerprint(model)}
     R["wall_clock_seconds"] = time.time() - t_start

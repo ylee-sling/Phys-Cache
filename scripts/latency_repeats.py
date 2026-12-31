@@ -20,7 +20,7 @@ import json
 import os
 import sys
 import time
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 import numpy as np
 import torch
@@ -33,9 +33,11 @@ from src import evaluation as ev                                           # noq
 from src.cache_policies import FullCache                                    # noqa: E402
 from run_sandbox_hypotheses import (K, L, R_MAIN, W_PROTECT, budgets, log, make_diag, policy_suite,  # noqa: E402
                                     prepare_backbone, prepare_data)
+from src.runtime import Runtime, add_runtime_args, make_runtime, runtime_from_args   # noqa: E402
 
 
-def time_seed(seed: int, tag: str, reps: int, artifacts: str, results: str) -> Dict:
+def time_seed(seed: int, tag: str, reps: int, artifacts: str, results: str, runtime: Optional[Runtime] = None) -> Dict:
+    runtime = runtime or make_runtime("cpu", "fp32")
     res_path = os.path.join(results, f"hypotheses{tag}.json")
     ckpt_path = os.path.join(artifacts, f"backbone_data_seed{seed}.pt")
     for path in (res_path, ckpt_path):
@@ -45,7 +47,7 @@ def time_seed(seed: int, tag: str, reps: int, artifacts: str, results: str) -> D
     with open(res_path) as fh:
         cal = json.load(fh)["calibration"]["data"]
     pde, data = prepare_data(artifacts, seed, False)
-    model, norm, _ = prepare_backbone("data", pde, data, artifacts, seed, False, 0, 0)
+    model, norm, _ = prepare_backbone("data", pde, data, artifacts, seed, False, 0, 0, runtime)
     diag = make_diag(pde, data, norm)
     suite = policy_suite(diag, cal)
     budget = budgets(model.N)[R_MAIN]
@@ -72,7 +74,10 @@ def time_seed(seed: int, tag: str, reps: int, artifacts: str, results: str) -> D
 def build_table(R: Dict) -> str:
     seeds = sorted(R["seeds"], key=int)
     names = list(R["seeds"][seeds[0]]["policies"])
-    lines = ["### Repeated latency measurement at r = 0.25 (single sequence, one CPU thread)\n",
+    rt = R["config"].get("runtime") or {}
+    where = ("one CPU thread" if rt.get("device", "cpu") == "cpu"
+             else f"{rt.get('gpu', rt['device'])}, {rt.get('amp', 'fp32')}")
+    lines = [f"### Repeated latency measurement at r = 0.25 (single sequence, {where})\n",
              "Speed-up over the full KV cache (Eq. 69), median [min, max] over independent repetitions of the whole "
              "round-robin measurement; `step ms` is the median step time of the full cache in each repetition.\n",
              "| Policy | " + " | ".join(f"seed {s} ({R['seeds'][s]['reps']} repetitions)" for s in seeds) + " |",
@@ -97,12 +102,16 @@ def main() -> None:
     ap.add_argument("--reps", type=int, default=5)
     ap.add_argument("--artifacts", default=os.path.join(ROOT, "artifacts"))
     ap.add_argument("--results", default=os.path.join(ROOT, "results"))
+    add_runtime_args(ap)
     args = ap.parse_args()
     tic = time.time()
-    R: Dict = {"seeds": {}, "config": {"ratio": R_MAIN, "L": L, "K": K, "torch": torch.__version__}}
+    rt = runtime_from_args(args)
+    log(f"[runtime] {rt.describe()}")
+    R: Dict = {"seeds": {}, "config": {"ratio": R_MAIN, "L": L, "K": K, "torch": torch.__version__,
+                                       "runtime": rt.describe()}}
     for seed in args.seeds:
         tag = "" if seed == 0 else f"_seed{seed}"
-        R["seeds"][str(seed)] = time_seed(seed, tag, args.reps, args.artifacts, args.results)
+        R["seeds"][str(seed)] = time_seed(seed, tag, args.reps, args.artifacts, args.results, rt)
     R["wall_clock_seconds"] = time.time() - tic
     with open(os.path.join(args.results, "latency_repeats.json"), "w") as fh:
         json.dump(R, fh, indent=1)

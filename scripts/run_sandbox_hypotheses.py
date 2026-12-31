@@ -16,6 +16,13 @@ Usage
     python scripts/run_sandbox_hypotheses.py                 # everything (re-uses cached artifacts)
     python scripts/run_sandbox_hypotheses.py --retrain       # ignore cached data / checkpoints
     python scripts/run_sandbox_hypotheses.py --stage prepare # only simulate + train + freeze
+    python scripts/run_sandbox_hypotheses.py --device cuda --amp bf16 --num-workers 4    # NVIDIA GPU
+
+Devices.  ``--device auto`` (default) uses CUDA when it is available and the CPU
+otherwise.  The backbone, the validation / test splits, the cache policies and
+all metrics then live on that device; training batches come from a DataLoader
+(``--num-workers``).  On the CPU every run is float32 and reproduces the
+numbers of RESULTS.md; the shipped checkpoints were trained on the CPU.
 """
 from __future__ import annotations
 
@@ -36,10 +43,12 @@ sys.path.insert(0, ROOT)
 from src import evaluation as ev                                           # noqa: E402
 from src.cache_policies import (H2O, CachePolicy, FullCache, PhysCache, RandomEviction, SlidingWindow,  # noqa: E402
                                 StreamingLLM, budget_from_ratio)
+from src.data import split_to_device                                         # noqa: E402
 from src.diagnostics import PhysicalDiagnostics                              # noqa: E402
 from src.model import (BlockCausalForecaster, ModelConfig, Normalizer, TrainConfig, freeze,  # noqa: E402
                        train_backbone)
 from src.pde_sim import PDEConfig, channel_stats, make_splits                # noqa: E402
+from src.runtime import Runtime, add_runtime_args, make_runtime, runtime_from_args   # noqa: E402
 
 # --------------------------------------------------------------------------- #
 # Experimental protocol (shared with run_symbolic_extensions.py)
@@ -77,7 +86,7 @@ def prepare_data(art_dir: str, seed: int, retrain: bool) -> Tuple[PDEConfig, Dic
     pde = PDEConfig(T=L + K)
     path = os.path.join(art_dir, f"data_seed{seed}.pt")
     if os.path.exists(path) and not retrain:
-        data = torch.load(path)
+        data = torch.load(path, map_location="cpu")
         log(f"[data] loaded {path}")
     else:
         tic = time.time()
@@ -88,8 +97,15 @@ def prepare_data(art_dir: str, seed: int, retrain: bool) -> Tuple[PDEConfig, Dic
 
 
 def prepare_backbone(name: str, pde: PDEConfig, data: Dict, art_dir: str, seed: int, retrain: bool,
-                     tf_steps: int, ro_steps: int) -> Tuple[BlockCausalForecaster, Normalizer, Dict]:
-    """Train (or load) one backbone and freeze it: Theta_PhysCache = Theta_Full = Theta*."""
+                     tf_steps: int, ro_steps: int,
+                     runtime: Optional[Runtime] = None) -> Tuple[BlockCausalForecaster, Normalizer, Dict]:
+    """Train (or load) one backbone and freeze it: Theta_PhysCache = Theta_Full = Theta*.
+
+    The backbone is returned on ``runtime.device`` with the mixed-precision mode
+    of ``runtime`` switched on (CPU / float32 when ``runtime`` is omitted).
+    Checkpoints are stored as CPU tensors, so they load on any machine.
+    """
+    runtime = runtime or make_runtime("cpu", "fp32")
     mean, std = channel_stats(data["train"]["fields"])
     norm = Normalizer(mean, std)
     mcfg = ModelConfig(C=2, H=pde.H, W=pde.W)
@@ -98,20 +114,21 @@ def prepare_backbone(name: str, pde: PDEConfig, data: Dict, art_dir: str, seed: 
     torch.manual_seed(seed)
     model = BlockCausalForecaster(mcfg)
     if os.path.exists(path) and not retrain:
-        ck = torch.load(path)
+        ck = torch.load(path, map_location="cpu")
         model.load_state_dict(ck["state_dict"])
         info = ck["info"]
         log(f"[backbone:{name}] loaded {path}")
     else:
         log(f"[backbone:{name}] training {tcfg.tf_steps} teacher-forced + {tcfg.ro_steps} rollout steps "
-            f"(beta_s={tcfg.beta_s}, beta_r={tcfg.beta_r})")
+            f"(beta_s={tcfg.beta_s}, beta_r={tcfg.beta_r}) on {runtime.device} [{runtime.amp}]")
         tic = time.time()
-        history = train_backbone(model, norm, pde, data["train"], tcfg, log=log, log_every=100)
+        runtime.prepare_model(model)
+        history = train_backbone(model, norm, pde, data["train"], tcfg, log=log, log_every=100, runtime=runtime)
         info = {"train_seconds": time.time() - tic, "history": history, "train_config": tcfg.to_dict(),
                 "model_config": mcfg.to_dict(), "n_params": sum(p.numel() for p in model.parameters())}
-        torch.save({"state_dict": model.state_dict(), "info": info}, path)
+        torch.save({"state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()}, "info": info}, path)
         log(f"[backbone:{name}] trained in {info['train_seconds']:.0f}s -> {path}")
-    return freeze(model), norm, info
+    return freeze(runtime.prepare_model(model)), norm, info
 
 
 def make_diag(pde: PDEConfig, data: Dict, norm: Normalizer, patch: int = 4, pre_filter=None) -> PhysicalDiagnostics:
@@ -132,6 +149,14 @@ def param_fingerprint(model: torch.nn.Module) -> float:
 def persistence_rmse(data: Dict, norm: Normalizer) -> List[float]:
     z = norm.encode(data["fields"])
     return (z[:, L - 1:L] - z[:, L:L + K]).pow(2).mean(dim=(0, 2, 3, 4)).sqrt().tolist()
+
+
+def eval_splits(data: Dict, runtime: Runtime) -> Tuple[Dict, Dict]:
+    """Validation and test splits on the device of the run, each loaded once through a DataLoader
+    (pinned memory and non-blocking transfers on CUDA); every policy is then evaluated on the same
+    device tensors."""
+    return (split_to_device(data["val"], runtime.device, runtime.num_workers),
+            split_to_device(data["test"], runtime.device, runtime.num_workers))
 
 
 # --------------------------------------------------------------------------- #
@@ -297,7 +322,7 @@ def run_oracle(model, norm, diag, pde, val, test, cal, n_per_cell: Optional[int]
         truth = test["fields"][i, L:L + K].double()
         pol = PhysCache(diag, lam, w, rho, always_score=True)
         ref, first = ev.decision_state(m64, norm, pol, x_ctx, v_ctx)
-        meta = {k: v[0] for k, v in ref.meta.items()}
+        meta = {k: v[0].cpu() for k, v in ref.meta.items()}       # offline analysis of the scores on the host
         elig = meta["time"] <= L - W_PROTECT                       # outside M_L: tokens a policy may evict
         pos = ev.stratified_token_sample(meta["time"], meta["phys"], meta["attn"], elig, tau_p, tau_a,
                                          n_per_cell, gen)
@@ -535,6 +560,14 @@ def fmt_pair(d: Dict, prec: int = 4) -> str:
     return f"{d['diff']:+.{prec}f} [{d['lo']:+.{prec}f}, {d['hi']:+.{prec}f}]"
 
 
+def device_note(R: Dict) -> str:
+    """Empty for CPU runs (the reference tables); names the accelerator and precision otherwise."""
+    rt = R.get("config", {}).get("runtime") or {}
+    if rt.get("device", "cpu") == "cpu":
+        return ""
+    return f" (latency on {rt.get('gpu', rt['device'])}, {rt.get('amp', 'fp32')})"
+
+
 def build_tables(R: Dict) -> str:
     out: List[str] = []
     A = out.append
@@ -573,7 +606,7 @@ def build_tables(R: Dict) -> str:
         A(f"| {n} | " + " | ".join(f"{S['policies'][n][str(r)]['rmse']:.4f}" for r in RATIOS) + " |")
     A("")
 
-    A(f"### H4c. Physical consistency, memory and latency at r = {R_MAIN}\n")
+    A(f"### H4c. Physical consistency, memory and latency at r = {R_MAIN}{device_note(R)}\n")
     A("| Policy | RMSE | Delta_RMSE % | E_grad (Eq. 66) | E_pde (Eq. 67) | Spectral err. | HF spectral |log10| | Mass drift | Var. drift | eta_mem % (peak) | eta_mem % (mean) | Step ms (median) | Speed-up |")
     A("|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     f = S["full"]
@@ -725,11 +758,14 @@ def main() -> None:
     ap.add_argument("--artifacts", default=os.path.join(ROOT, "artifacts"))
     ap.add_argument("--out", default=os.path.join(ROOT, "results"))
     ap.add_argument("--tag", default="", help="suffix for output files (e.g. for extra training seeds)")
+    add_runtime_args(ap)
     args = ap.parse_args()
     os.makedirs(args.artifacts, exist_ok=True)
     os.makedirs(args.out, exist_ok=True)
     torch.manual_seed(args.seed)
     t_start = time.time()
+    rt = runtime_from_args(args)
+    log(f"[runtime] {rt.describe()}")
 
     pde, data = prepare_data(args.artifacts, args.seed, args.retrain)
     models, infos = {}, {}
@@ -738,11 +774,11 @@ def main() -> None:
         ap.error("--backbones must include 'data'")
     for name in args.backbones:
         models[name], norm, infos[name] = prepare_backbone(name, pde, data, args.artifacts, args.seed, args.retrain,
-                                                           args.tf_steps, args.ro_steps)
+                                                           args.tf_steps, args.ro_steps, rt)
     if args.stage == "prepare":
         return
     fingerprints = {n: param_fingerprint(m) for n, m in models.items()}
-    val, test = data["val"], data["test"]
+    val, test = eval_splits(data, rt)
     diag = make_diag(pde, data, norm)
     N = models["data"].N
     bud = budgets(N)
@@ -755,7 +791,7 @@ def main() -> None:
                    "diag_q05": diag.q05, "diag_q95": diag.q95,
                    "grid": {"lambda": list(LAMBDAS), "rho": list(RHOS), "weights": WEIGHT_SETS,
                             "calibration_ratios": list(CALIB_RATIOS)},
-                   "torch": torch.__version__, "threads": torch.get_num_threads()},
+                   "torch": torch.__version__, "threads": torch.get_num_threads(), "runtime": rt.describe()},
         "budgets": {str(r): b for r, b in bud.items()},
         "persistence_rmse_h": persistence_rmse(test, norm),
     }
